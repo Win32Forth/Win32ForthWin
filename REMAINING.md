@@ -26,8 +26,9 @@ Win32ForthZ is the git repo. Its git root is the folder that contains
 `Makefile`, `build\`, and the inner `Win32ForthZ\` sources. The
 image-header address names (`&ORIGIN`, `&APP-ACTUAL`,
 `&SYS-SEPARATION`, and the vector cells) are committed in `0b3a93e`.
-Do not revert them. Version 0.6.1 (build 5) is the Windows directory,
-file, and EDIT words. Do not commit either tree unless asked.
+Do not revert them. Version 0.7.0 (build 6) is the x64 Windows console.
+0.6.1 (build 5) is the Windows directory, file, and EDIT words. Do not
+commit either tree unless asked.
 
 Win32ForthWin is its own git repo, https://github.com/Win32Forth/Win32ForthWin.
 A git directory also exists on the parent `XCodeProjects` folder. Do not
@@ -94,11 +95,12 @@ them on the Windows 11 ARM64 guest. `build\w32fwin.exe` runs.
   not reverse them.
 - Compat `2@` is Win32Forth order, not ANS order: TOS is the low cell
   at `addr`, NOS is the high cell at `addr+4`.
-- The Mac version is 0.6.1 build 5. No DMG and no GitHub release unless
-  asked.
+- The Mac version is 0.7.0 build 6. No new DMG unless asked. The
+  published disk image is still `Win32ForthZ-0.5.1.dmg`. The Windows
+  0.7.0 release is the two per-user installers.
 - Git author, if a commit is requested later: `Win32Forth <win32forth@mac.com>`.
-- Finish the ARM64 console before any x86 work. An x86 image of a kernel
-  that has not yet run on Windows is two unknowns at once.
+- The ARM64 console and the x64 console have both run (v0.7.0). Do not
+  start a second kernel.
 
 ## Image the host must boot
 
@@ -450,6 +452,16 @@ That is the ARM64 Windows version of this host. `DIR`, `CHDIR`, and
 
 ## Part 2. x86 Windows, after Part 1 has run
 
+Part 2 has run on this guest. `PROCESSOR_ARCHITECTURE` was `ARM64`.
+`build\w32fwin-x64.exe` is PE machine `0x8664`. The image is
+`Win32ForthZ\build\tkernel-x64.img`. `tkernel.img` was not overwritten
+(32976 bytes, 2026-12-16 13:37:24). The banner was `dual`,
+`entry=62396`, `cfa=4096`, `SP0=4186112`, `RP0=4190208`, `eval=61452`.
+`--eval "2 3 + . CR"` printed `5` and exited 0. There was no fault.
+COLD printed `extend-mac loaded` and `files-win loaded`. The Part 1
+interactive checks passed under emulation, including APPSAVE of an x64
+program. `arm64_to_ml64.py` was not run on `tkernel.fth`.
+
 The x86 version is an x64 process with the same 32-bit image layout and
 the same `win_load.c` console. It runs under emulation on this ARM64
 VM. A second PC is not required.
@@ -578,10 +590,10 @@ with x64 CODE, not a second Forth.
 Name the output `tkernel-x64.img`. Do not overwrite `tkernel.img`.
 The ARM64 exe and the x64 exe can share `win_load.c`. Split the enter
 stub: `win_enter.asm` for armasm64, `win_enter_x64.asm` for ml64.
-`build-x64.bat` should call `vcvarsall x64` (EditForthWin's
-`build-x64.bat` is the pattern), assemble with `ml64`, and link
-`/GUARD:NO` `/SUBSYSTEM:CONSOLE`. On this ARM64 VM that produces an
-x64 exe, and Windows runs it under emulation.
+`build-x64.bat` calls `vcvarsall arm64_x64` (EditForthWin's
+`build-x64.bat` is the pattern). Do not change that to `vcvarsall x64`
+on this ARM64 guest. It assembles with `ml64` and links `/GUARD:NO`
+`/SUBSYSTEM:CONSOLE`. The exe is x64, and Windows runs it under emulation.
 
 ### x64 tests
 
@@ -601,6 +613,8 @@ banner. Do not expect 24232.
 
 ### x86 is complete when
 
+These passed on 2026-12-16. The banner is in the Part 2 opening.
+
 - ARM64 Part 1 is already done.
 - `tkernel-x64.img` is produced without overwriting the ARM64 image.
 - `w32fwin-x64.exe` prints `5` for the eval test.
@@ -619,7 +633,8 @@ Leave these until both consoles have run.
 - Portable Utils, FLOAT.F, and an ARM64 or x64 disassembler.
   CHDIR, CD, DIR, and the ANSI file words are in `files-win.fth`.
 - The Mac Swift console, code signing, and the `.app` APPSAVE path.
-- A DMG or a GitHub release.
+- A new Mac DMG. The Windows GitHub release is 0.7.0. The published
+  Mac disk image is still `Win32ForthZ-0.5.1.dmg`.
 - Commits. Ask first. Do not commit from the `XCodeProjects` parent.
 
 ## Report format

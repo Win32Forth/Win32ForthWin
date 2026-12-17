@@ -1,4 +1,6 @@
 build/
+Install/payload/
+dist/
 *.obj
 *.exe
 *.pdb

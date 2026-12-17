@@ -6,8 +6,11 @@
  * stay in the Win32ForthZ tree. This file is the host: it maps the image,
  * plants the same HOST_* slots the Mac loader plants, and enters COLD.
  *
- * Forth addresses are 32-bit offsets. x25 is the writable view and x27 is
- * the executable view of the same pages. CELL is 4. The process is 64-bit.
+ * Forth addresses are 32-bit offsets. On ARM64, x25 is the writable view
+ * and x27 is the executable view. On x64 those origins are r15 and r14,
+ * and the host slots point at trampolines in win_enter_x64.asm. CELL is
+ * 4. The process is 64-bit. The default image is tkernel.img on ARM64
+ * and tkernel-x64.img on x64.
  *
  * Link with /GUARD:NO. Image NEXT is BR into the mapped code, and Control
  * Flow Guard does not know those targets.
@@ -74,6 +77,16 @@
 #define MAP_SIZE           (4u * 1024u * 1024u)
 #define PATH_N             1024
 
+#ifdef _M_X64
+#define W32F_IMAGE_NAME    "tkernel-x64.img"
+#define W32F_BANNER \
+    "=== Win32ForthWin 0.7.0 x64 === Dec 17, 2026 07:27 AM ==="
+#else
+#define W32F_IMAGE_NAME    "tkernel.img"
+#define W32F_BANNER \
+    "=== Win32ForthWin 0.7.0 === Dec 17, 2026 07:27 AM ==="
+#endif
+
 /* Saved by win_enter.asm across COLD / (EVAL-LINE). */
 uint64_t w32f_saved_fp;
 uint64_t w32f_enter_dbg[5];
@@ -83,6 +96,18 @@ uint64_t w32f_saved_tos;
 
 extern int w32f_img_enter(void *rw, void *rx, uint32_t entry_cfa);
 extern void w32f_img_retc(void);
+
+#ifdef _M_X64
+extern void w32f_tramp_emit(void);
+extern void w32f_tramp_key(void);
+extern void w32f_tramp_keyq(void);
+extern void w32f_tramp_open(void);
+extern void w32f_tramp_refill(void);
+extern void w32f_tramp_close(void);
+extern void w32f_tramp_save2(void);
+extern void w32f_tramp_appsave(void);
+extern void w32f_host_stub(void);
+#endif
 
 static uint8_t *g_rw;
 static uint8_t *g_rx;
@@ -552,6 +577,7 @@ enum {
 #define EDIT_SAVE   1001
 #define EDIT_CLOSE  1002
 
+#ifndef _M_X64
 /* Assembled by armasm64. Origin 0x190, 64 bytes, ends before 0x1D8.
  *   stp x29, x30, [sp, #-16]!
  *   mov x0, x22
@@ -570,6 +596,7 @@ static const uint32_t host_stub_insns[] = {
     0x14000003u, 0xF940F336u, 0xB941EB34u, 0xB8404660u,
     0x8B204335u, 0xB94002A0u, 0x8B204361u, 0xD61F0020u
 };
+#endif
 
 static HANDLE g_file[FORTH_FILES];
 static HWND g_ed_text, g_ed_save, g_ed_close;
@@ -1272,11 +1299,44 @@ static void host_dispatch(uint64_t sp, uint32_t sel) {
     host_done(sp, tos);
 }
 
+#ifdef _M_X64
+/* ml64 calls these. Non-static so the names stay undecorated.
+ * The ARM64 build keeps calling the static functions directly. */
+void w32f_c_emit(int c) { img_emit(c); }
+int w32f_c_key(void) { return img_key(); }
+int w32f_c_keyq(void) { return img_keyq(); }
+int w32f_c_open(const char *path) { return img_open_inc(path); }
+int w32f_c_refill(void) { return img_refill(); }
+void w32f_c_close(void) { img_close_inc(); }
+int w32f_c_save2(uint32_t haddr, uint32_t hlen, uint32_t daddr,
+                 uint32_t dlen, const char *path) {
+    return host_save2(haddr, hlen, daddr, dlen, path);
+}
+int w32f_c_appsave(const char *path) { return host_appsave(path); }
+void w32f_c_dispatch(uint64_t sp, uint32_t sel) { host_dispatch(sp, sel); }
+#endif
+
 static void plant_stub(void) {
+#ifdef _M_X64
+    /* mov rax, imm64 / jmp rax. The first cell is nonzero, so files-win
+     * loads. The jmp is not a call. The stub ends with NEXT. */
+    uint8_t stub[12];
+    uint64_t target = (uint64_t)(uintptr_t)w32f_host_stub;
+    void *fn = (void *)(uintptr_t)w32f_c_dispatch;
+
+    stub[0] = 0x48;
+    stub[1] = 0xB8;
+    memcpy(stub + 2, &target, 8);
+    stub[10] = 0xFF;
+    stub[11] = 0xE0;
+    memcpy(g_rw + HOST_STUB, stub, sizeof stub);
+    memcpy(g_rw + HOST_FN, &fn, sizeof fn);
+#else
     void *fn = (void *)(uintptr_t)host_dispatch;
 
     memcpy(g_rw + HOST_STUB, host_stub_insns, sizeof host_stub_insns);
     memcpy(g_rw + HOST_FN, &fn, sizeof fn);
+#endif
 }
 
 static void plant_ptr(unsigned off, void *fn) {
@@ -1285,6 +1345,17 @@ static void plant_ptr(unsigned off, void *fn) {
 
 static void plant_hosts(void) {
     plant_stub();
+#ifdef _M_X64
+    plant_ptr(HOST_EMIT, (void *)(uintptr_t)w32f_tramp_emit);
+    plant_ptr(HOST_KEY, (void *)(uintptr_t)w32f_tramp_key);
+    plant_ptr(HOST_KEYQ, (void *)(uintptr_t)w32f_tramp_keyq);
+    plant_ptr(HOST_RETC, (void *)(uintptr_t)w32f_img_retc);
+    plant_ptr(HOST_INCLUDED, (void *)(uintptr_t)w32f_tramp_open);
+    plant_ptr(HOST_REFILL, (void *)(uintptr_t)w32f_tramp_refill);
+    plant_ptr(HOST_CLOSE, (void *)(uintptr_t)w32f_tramp_close);
+    plant_ptr(HOST_SAVE2, (void *)(uintptr_t)w32f_tramp_save2);
+    plant_ptr(HOST_APPSAVE, (void *)(uintptr_t)w32f_tramp_appsave);
+#else
     plant_ptr(HOST_EMIT, (void *)(uintptr_t)img_emit);
     plant_ptr(HOST_KEY, (void *)(uintptr_t)img_key);
     plant_ptr(HOST_KEYQ, (void *)(uintptr_t)img_keyq);
@@ -1294,6 +1365,7 @@ static void plant_hosts(void) {
     plant_ptr(HOST_CLOSE, (void *)(uintptr_t)img_close_inc);
     plant_ptr(HOST_SAVE2, (void *)(uintptr_t)host_save2);
     plant_ptr(HOST_APPSAVE, (void *)(uintptr_t)host_appsave);
+#endif
     console_publish();
     wr32(g_rw + V_SP0, MAP_SIZE - 0x2000u);
     wr32(g_rw + V_RP0, MAP_SIZE - 0x1000u);
@@ -1368,13 +1440,61 @@ static LONG CALLBACK on_fault(EXCEPTION_POINTERS *ep) {
     }
     pc = (ULONG_PTR)ep->ExceptionRecord->ExceptionAddress;
     fprintf(stderr, "w32fwin: exception %08lx pc=%p\n", code, (void *)pc);
+#ifdef _M_X64
+    fprintf(stderr, "  r15=%I64x r14=%I64x entry=%I64x cfa=%I64x br=%I64x\n",
+#else
     fprintf(stderr, "  x25=%I64x x27=%I64x entry=%I64x cfa=%I64x br=%I64x\n",
+#endif
             (unsigned long long)w32f_enter_dbg[0],
             (unsigned long long)w32f_enter_dbg[1],
             (unsigned long long)w32f_enter_dbg[2],
             (unsigned long long)w32f_enter_dbg[3],
             (unsigned long long)w32f_enter_dbg[4]);
     p = (uint8_t *)pc;
+#ifdef _M_X64
+    {
+        int i;
+        CONTEXT *cx = ep->ContextRecord;
+        if (cx) {
+            fprintf(stderr,
+                    "  rax=%I64x rcx=%I64x rdx=%I64x rbx=%I64x\n"
+                    "  rsi=%I64x rdi=%I64x rbp=%I64x rsp=%I64x\n"
+                    "  r12=%I64x r13=%I64x rip=%I64x\n",
+                    (unsigned long long)cx->Rax, (unsigned long long)cx->Rcx,
+                    (unsigned long long)cx->Rdx, (unsigned long long)cx->Rbx,
+                    (unsigned long long)cx->Rsi, (unsigned long long)cx->Rdi,
+                    (unsigned long long)cx->Rbp, (unsigned long long)cx->Rsp,
+                    (unsigned long long)cx->R12, (unsigned long long)cx->R13,
+                    (unsigned long long)cx->Rip);
+            if (g_rw) {
+                uint32_t cell;
+                int k;
+                uintptr_t rsp = (uintptr_t)cx->Rdi;
+                uintptr_t base = (uintptr_t)g_rw;
+                fprintf(stderr, "  hostsp=%I64x\n",
+                        (unsigned long long)*(uint64_t *)(g_rw + HOST_SP));
+                for (k = 0; k < 6; k++) {
+                    if (rsp + (unsigned)k * 4u < base ||
+                        rsp + (unsigned)k * 4u + 4u > base + MAP_SIZE)
+                        break;
+                    memcpy(&cell, (void *)(rsp + (unsigned)k * 4u), 4);
+                    fprintf(stderr, "  rs%d=%u\n", k, cell);
+                }
+            }
+        }
+        if (g_rx && p >= g_rx && p + 16 <= g_rx + MAP_SIZE) {
+            fprintf(stderr, "  rx off=%I64u bytes=",
+                    (unsigned long long)(p - g_rx));
+            for (i = 0; i < 16; i++) fprintf(stderr, "%02x", p[i]);
+            fprintf(stderr, "\n");
+        } else if (g_rw && p >= g_rw && p + 16 <= g_rw + MAP_SIZE) {
+            fprintf(stderr, "  rw off=%I64u bytes=",
+                    (unsigned long long)(p - g_rw));
+            for (i = 0; i < 16; i++) fprintf(stderr, "%02x", p[i]);
+            fprintf(stderr, "\n");
+        }
+    }
+#else
     if (g_rx && p >= g_rx && p + 4 <= g_rx + MAP_SIZE) {
         fprintf(stderr, "  rx off=%I64u insn=%08x\n",
                 (unsigned long long)(p - g_rx), rd32(p));
@@ -1382,6 +1502,7 @@ static LONG CALLBACK on_fault(EXCEPTION_POINTERS *ep) {
         fprintf(stderr, "  rw off=%I64u insn=%08x\n",
                 (unsigned long long)(p - g_rw), rd32(p));
     }
+#endif
     fflush(stderr);
     ExitProcess(1);
     return EXCEPTION_EXECUTE_HANDLER;
@@ -1534,7 +1655,7 @@ static int absolute_path(const char *in, char *out, size_t n) {
 static void maybe_chdir_to_repo(const char *image) {
     char dir[PATH_N];
     size_t n;
-    const char *suf = "\\build\\tkernel.img";
+    const char *suf = "\\build\\" W32F_IMAGE_NAME;
 
     if (!g_auto_chdir || !ends_with_ci(image, suf)) return;
     n = strlen(image) - strlen(suf);
@@ -1569,27 +1690,28 @@ static int find_image(const char *given, char *out, size_t n) {
         snprintf(out, n, "%s", env);
         return 0;
     }
-    if (file_exists("build\\tkernel.img")) {
-        snprintf(out, n, "build\\tkernel.img");
+    if (file_exists("build\\" W32F_IMAGE_NAME)) {
+        snprintf(out, n, "build\\" W32F_IMAGE_NAME);
         g_auto_chdir = 1;
         return 0;
     }
-    if (file_exists("..\\Win32ForthZ\\build\\tkernel.img")) {
-        snprintf(out, n, "..\\Win32ForthZ\\build\\tkernel.img");
+    if (file_exists("..\\Win32ForthZ\\build\\" W32F_IMAGE_NAME)) {
+        snprintf(out, n, "..\\Win32ForthZ\\build\\" W32F_IMAGE_NAME);
         g_auto_chdir = 1;
         return 0;
     }
     exe_dir(dir, sizeof dir);
     if (dir[0]) {
         snprintf(candidate, sizeof candidate,
-                 "%s\\..\\..\\Win32ForthZ\\build\\tkernel.img", dir);
+                 "%s\\..\\..\\Win32ForthZ\\build\\" W32F_IMAGE_NAME, dir);
         if (file_exists(candidate)) {
             snprintf(out, n, "%s", candidate);
             g_auto_chdir = 1;
             return 0;
         }
     }
-    fprintf(stderr, "w32fwin: no tkernel.img. Pass the image path, or set W32F_IMAGE.\n");
+    fprintf(stderr, "w32fwin: no %s. Pass the image path, or set W32F_IMAGE.\n",
+            W32F_IMAGE_NAME);
     return -1;
 }
 
@@ -1610,17 +1732,7 @@ static void setup_console(void) {
     }
     if (GetConsoleMode(out, &mode)) g_console_out = 1;
     SetConsoleOutputCP(CP_UTF8);
-    {
-        char self[PATH_N];
-        char *base;
-        if (exe_module(self, sizeof self) == 0) {
-            base = strrchr(self, '\\');
-            if (!base) base = strrchr(self, '/');
-            SetConsoleTitleA(base ? base + 1 : self);
-        } else {
-            SetConsoleTitleA("Win32ForthWin");
-        }
-    }
+    SetConsoleTitleA(W32F_BANNER);
 }
 
 static void restore_console(void) {
@@ -1640,8 +1752,8 @@ static void usage(void) {
             "\n"
             "Boots a Win32ForthZ tkernel image. With no image, a program\n"
             "written by APPSAVE boots the dictionary stored in itself.\n"
-            "Otherwise the search is build\\tkernel.img, then\n"
-            "..\\Win32ForthZ\\build\\tkernel.img, then the image beside this\n"
+            "Otherwise the search is build\\" W32F_IMAGE_NAME ", then\n"
+            "..\\Win32ForthZ\\build\\" W32F_IMAGE_NAME ", then the image beside this\n"
             "project. W32F_IMAGE is used when this program has no stored\n"
             "dictionary.\n"
             "\n"
@@ -1694,6 +1806,8 @@ int main(int argc, char **argv) {
     AddVectoredExceptionHandler(1, on_fault);
     setup_console();
     SetConsoleCtrlHandler(on_ctrl, TRUE);
+    if (!eval)
+        fputs(W32F_BANNER "\n", stdout);
     if (boot_path(full) != 0) {
         restore_console();
         return 1;
