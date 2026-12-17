@@ -12,17 +12,22 @@
  * Link with /GUARD:NO. Image NEXT is BR into the mapped code, and Control
  * Flow Guard does not know those targets.
  *
- * This host was written on the Mac. It has not been compiled or run on
- * Windows.
+ * DIR, CHDIR, the ANSI file words, and EDIT enter through a stub planted
+ * at origin 0x190. The function pointer is at 0x1D8. A Windows HANDLE
+ * does not fit in a Forth cell, so file ids are small integers.
  */
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
 
 #define MAGICN             26350037u
 #define HDR_MAGIC          4
@@ -41,6 +46,13 @@
 #define HOST_REFILL        0xB0
 #define HOST_CLOSE         0xB8
 #define HOST_APPSAVE       0xE0
+
+/* 0x190..0x1FF is the header gap before POCKET. The stub is code.
+ * 0x1D8 is the dispatcher pointer. 0x1E0 is the stack result. */
+#define HOST_STUB          0x190
+#define HOST_FN            0x1D8
+#define HOST_SP            0x1E0
+#define HOST_TOS           0x1E8
 
 #define CON_X              0xE8
 #define CON_Y              0xEC
@@ -91,6 +103,15 @@ static uint32_t sl_stack[MAX_INC];
 static int inc_depth;
 
 static int g_auto_chdir;
+
+static int absolute_path(const char *in, char *out, size_t n);
+static int ends_with_ci(const char *s, const char *suf);
+
+static uint16_t rd16(const uint8_t *p) {
+    uint16_t v;
+    memcpy(&v, p, 2);
+    return v;
+}
 
 static uint32_t rd32(const uint8_t *p) {
     uint32_t v;
@@ -305,12 +326,146 @@ static int host_save2(uint32_t haddr, uint32_t hlen, uint32_t daddr,
     return 0;
 }
 
-/* Dictionary snapshot. Not a Windows executable and not a Mac .app.
- * APPSAVE turns APP-TURNKEY on before this call, so the file skips AUTOLOAD.
- * The running image restores the flag after we return. */
+/* The running program plus the dictionary appended after the PE.
+ * A saved program is larger than this. */
+#define FILE_CAP (MAP_SIZE + (2u * 1024u * 1024u))
+
+static int exe_module(char *out, size_t n) {
+    DWORD got = GetModuleFileNameA(NULL, out, (DWORD)n);
+    if (got == 0 || got >= n) {
+        if (n) out[0] = 0;
+        return -1;
+    }
+    return 0;
+}
+
+/* First byte after the PE sections. An APPSAVE dictionary starts there. */
+static int pe_payload_off(const uint8_t *file, size_t flen, size_t *off) {
+    uint32_t lfanew, nsec, opt_size, i;
+    uint64_t end, sec;
+
+    if (flen < 0x40) return -1;
+    if (rd16(file) != 0x5A4D) return -1;
+    lfanew = rd32(file + 0x3C);
+    if ((uint64_t)lfanew + 24u > flen) return -1;
+    if (rd32(file + lfanew) != 0x00004550u) return -1;
+    nsec = rd16(file + lfanew + 6);
+    opt_size = rd16(file + lfanew + 20);
+    if (nsec > 96) return -1;
+    if ((uint64_t)lfanew + 24u + opt_size + (uint64_t)nsec * 40u > flen)
+        return -1;
+    if (rd16(file + lfanew + 24) != 0x20B) return -1;
+    end = rd32(file + lfanew + 24 + 60);
+    sec = (uint64_t)lfanew + 24u + opt_size;
+    for (i = 0; i < nsec; i++) {
+        uint64_t raw = rd32(file + sec + 20);
+        uint64_t rsz = rd32(file + sec + 16);
+        if (raw + rsz > end) end = raw + rsz;
+        sec += 40;
+    }
+    if (end > flen) return -1;
+    *off = (size_t)end;
+    return 0;
+}
+
+static int image_at(const uint8_t *file, size_t flen, size_t off) {
+    if (off + 32 > flen) return 0;
+    return rd32(file + off + HDR_MAGIC) == MAGICN;
+}
+
+/* 0 ok, -2 too large, -1 unreadable. */
+static int read_whole(const char *path, uint8_t **out, size_t *out_n) {
+    FILE *fp;
+    long flen;
+    uint8_t *file;
+
+    *out = NULL;
+    fp = fopen(path, "rb");
+    if (!fp) return -1;
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return -1;
+    }
+    flen = ftell(fp);
+    rewind(fp);
+    if (flen < 32) {
+        fclose(fp);
+        return -1;
+    }
+    if ((unsigned long)flen > FILE_CAP) {
+        fclose(fp);
+        return -2;
+    }
+    file = (uint8_t *)malloc((size_t)flen);
+    if (!file || fread(file, 1, (size_t)flen, fp) != (size_t)flen) {
+        fclose(fp);
+        free(file);
+        return -1;
+    }
+    fclose(fp);
+    *out = file;
+    *out_n = (size_t)flen;
+    return 0;
+}
+
+static int resolve_exe_dest(const char *in, char *out, size_t n) {
+    char abs[PATH_N];
+    size_t len;
+
+    if (!in || !in[0]) return -1;
+    if (absolute_path(in, abs, sizeof abs) != 0) return -1;
+    len = strlen(abs);
+    if (!ends_with_ci(abs, ".exe")) {
+        if (len + 4 >= sizeof abs) return -1;
+        memcpy(abs + len, ".exe", 5);
+        len += 4;
+    }
+    if (len + 1 > n) return -1;
+    memcpy(out, abs, len + 1);
+    return 0;
+}
+
+static int same_file(const char *a, const char *b) {
+    HANDLE ha, hb;
+    BY_HANDLE_FILE_INFORMATION ia, ib;
+    int same;
+
+    if (_stricmp(a, b) == 0) return 1;
+    ha = CreateFileA(a, FILE_READ_ATTRIBUTES,
+                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                     NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (ha == INVALID_HANDLE_VALUE) return 0;
+    hb = CreateFileA(b, FILE_READ_ATTRIBUTES,
+                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                     NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hb == INVALID_HANDLE_VALUE) {
+        CloseHandle(ha);
+        return 0;
+    }
+    same = GetFileInformationByHandle(ha, &ia) &&
+           GetFileInformationByHandle(hb, &ib) &&
+           ia.dwVolumeSerialNumber == ib.dwVolumeSerialNumber &&
+           ia.nFileIndexHigh == ib.nFileIndexHigh &&
+           ia.nFileIndexLow == ib.nFileIndexLow;
+    CloseHandle(ha);
+    CloseHandle(hb);
+    return same;
+}
+
+/* Copy this program and append the dictionary. A name with no .exe
+ * suffix gets one. APPSAVE turns APP-TURNKEY on before this call, so
+ * the saved program skips AUTOLOAD. The running image restores the
+ * flag after we return. The previous overlay, if this program was
+ * itself saved, is not copied. */
 static int host_appsave(const char *path) {
+    char dest[PATH_N];
+    char tmp[PATH_N];
+    char self[PATH_N];
+    uint8_t *pe = NULL;
+    size_t pe_n = 0, pe_end = 0;
     uint32_t aactual, sactual, ssep;
     FILE *fp;
+    int rd, bad;
 
     if (!g_rw || !path || !path[0]) return -1;
     aactual = rd32(g_rw + HDR_APP_ACTUAL);
@@ -318,27 +473,810 @@ static int host_appsave(const char *path) {
     ssep = rd32(g_rw + HDR_SYS_SEPARATION);
     if (aactual < 32 || (uint64_t)aactual > MAP_SIZE) return -1;
     if ((uint64_t)ssep + sactual > MAP_SIZE) return -1;
-    fp = fopen(path, "wb");
+    if (resolve_exe_dest(path, dest, sizeof dest) != 0) {
+        fprintf(stderr, "w32fwin: cannot use that filename\n");
+        return -1;
+    }
+    if (strlen(dest) + strlen(".building") >= sizeof tmp) {
+        fprintf(stderr, "w32fwin: filename is too long\n");
+        return -1;
+    }
+    if (exe_module(self, sizeof self) != 0) {
+        fprintf(stderr, "w32fwin: cannot find the running program\n");
+        return -1;
+    }
+    if (same_file(self, dest)) {
+        fprintf(stderr, "w32fwin: cannot replace the running program\n");
+        return -1;
+    }
+    rd = read_whole(self, &pe, &pe_n);
+    if (rd != 0 || pe_payload_off(pe, pe_n, &pe_end) != 0) {
+        free(pe);
+        fprintf(stderr, "w32fwin: cannot read the running program\n");
+        return -1;
+    }
+    snprintf(tmp, sizeof tmp, "%s.building", dest);
+    fp = fopen(tmp, "wb");
     if (!fp) {
-        fprintf(stderr, "w32fwin: cannot write %s\n", path);
+        free(pe);
+        fprintf(stderr, "w32fwin: cannot write %s\n", dest);
         return -1;
     }
-    if (fwrite(g_rw, 1, aactual, fp) != aactual) {
-        fclose(fp);
-        fprintf(stderr, "w32fwin: cannot write %s\n", path);
+    bad = 0;
+    if (fwrite(pe, 1, pe_end, fp) != pe_end) bad = 1;
+    else if (fwrite(g_rw, 1, aactual, fp) != aactual) bad = 1;
+    else if (sactual && fwrite(g_rw + ssep, 1, sactual, fp) != sactual) bad = 1;
+    if (fclose(fp) != 0) bad = 1;
+    free(pe);
+    if (bad) {
+        remove(tmp);
+        fprintf(stderr, "w32fwin: cannot write %s\n", dest);
         return -1;
     }
-    if (sactual && fwrite(g_rw + ssep, 1, sactual, fp) != sactual) {
-        fclose(fp);
-        fprintf(stderr, "w32fwin: cannot write %s\n", path);
+    if (!MoveFileExA(tmp, dest,
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        remove(tmp);
+        fprintf(stderr, "w32fwin: cannot write %s\n", dest);
         return -1;
     }
-    if (fclose(fp) != 0) {
-        fprintf(stderr, "w32fwin: cannot write %s\n", path);
-        return -1;
-    }
-    fprintf(stderr, "w32fwin: wrote dictionary image %s\n", path);
+    fprintf(stderr, "w32fwin: wrote %s\n", dest);
     return 0;
+}
+
+/* Selectors for (HOST). files-win.fth passes the same numbers. */
+enum {
+    OP_GETCWD = 0,
+    OP_CHDIR  = 1,
+    OP_DIR    = 2,
+    OP_EDIT   = 3,
+    OP_OPEN   = 4,
+    OP_CREATE = 5,
+    OP_CLOSE  = 6,
+    OP_READ   = 7,
+    OP_WRITE  = 8,
+    OP_DELETE = 9,
+    OP_RENAME = 10,
+    OP_FPOS   = 11,
+    OP_REPOS  = 12,
+    OP_FSIZE  = 13,
+    OP_STATUS = 14,
+    OP_FLUSH  = 15,
+    OP_RESIZE = 16,
+    OP_APPEND = 17,
+    OP_RLINE  = 18,
+    OP_WLINE  = 19
+};
+
+#define FORTH_FILES 32
+#define EDIT_CAP    (1024u * 1024u)
+#define EDIT_SAVE   1001
+#define EDIT_CLOSE  1002
+
+/* Assembled by armasm64. Origin 0x190, 64 bytes, ends before 0x1D8.
+ *   stp x29, x30, [sp, #-16]!
+ *   mov x0, x22
+ *   mov w1, w20
+ *   ldr x5, [x25, #0x1D8]
+ *   cbz x5, fail
+ *   blr x5
+ *   b   done
+ * fail: mov w20, #-1 / b next
+ * done: ldr x22, [x25, #0x1E0] / ldr w20, [x25, #0x1E8]
+ * next: the image NEXT sequence
+ */
+static const uint32_t host_stub_insns[] = {
+    0xA9BF7BFDu, 0xAA1603E0u, 0x2A1403E1u, 0xF940EF25u,
+    0xB4000065u, 0xD63F00A0u, 0x14000003u, 0x12800014u,
+    0x14000003u, 0xF940F336u, 0xB941EB34u, 0xB8404660u,
+    0x8B204335u, 0xB94002A0u, 0x8B204361u, 0xD61F0020u
+};
+
+static HANDLE g_file[FORTH_FILES];
+static HWND g_ed_text, g_ed_save, g_ed_close;
+static int g_ed_dirty, g_ed_load;
+static char g_ed_path[PATH_N];
+
+static void host_say(const char *s) {
+    if (!s) return;
+    while (*s) img_emit((unsigned char)*s++);
+}
+
+static void host_fmt(const char *fmt, ...) {
+    char buf[1200];
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    buf[sizeof buf - 1] = 0;
+    host_say(buf);
+}
+
+static int in_map(uint32_t addr, uint32_t len) {
+    if (!g_rw) return 0;
+    if ((uint64_t)addr + (uint64_t)len > MAP_SIZE) return 0;
+    return 1;
+}
+
+static int cell_ok(uint64_t sp) {
+    uintptr_t base, p;
+
+    if (!g_rw) return 0;
+    base = (uintptr_t)g_rw;
+    p = (uintptr_t)sp;
+    return p >= base && p + 4u <= base + MAP_SIZE;
+}
+
+static uint32_t cell_pop(uint64_t *sp) {
+    uint32_t v = 0;
+
+    if (cell_ok(*sp)) memcpy(&v, (void *)(uintptr_t)*sp, 4);
+    *sp += 4;
+    return v;
+}
+
+static void cell_push(uint64_t *sp, uint32_t v) {
+    *sp -= 4;
+    if (cell_ok(*sp)) memcpy((void *)(uintptr_t)*sp, &v, 4);
+}
+
+static void host_done(uint64_t sp, uint32_t tos) {
+    memcpy(g_rw + HOST_SP, &sp, 8);
+    wr32(g_rw + HOST_TOS, tos);
+}
+
+static int copy_forth(uint32_t addr, uint32_t len, char *dst, size_t cap) {
+    size_t n;
+
+    if (!dst || cap == 0 || !in_map(addr, len)) return -1;
+    n = len;
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, g_rw + addr, n);
+    dst[n] = 0;
+    return 0;
+}
+
+static int copy_z(uint32_t addr, char *dst, size_t cap) {
+    size_t i;
+
+    if (!dst || cap == 0 || !in_map(addr, 1)) return -1;
+    for (i = 0; i + 1 < cap; i++) {
+        if (!in_map(addr + (uint32_t)i, 1)) {
+            dst[0] = 0;
+            return -1;
+        }
+        dst[i] = (char)g_rw[addr + i];
+        if (dst[i] == 0) return 0;
+    }
+    dst[cap - 1] = 0;
+    return 0;
+}
+
+static HANDLE file_handle(uint32_t id) {
+    if (id == 0 || id >= FORTH_FILES) return NULL;
+    return g_file[id];
+}
+
+static uint32_t file_alloc(HANDLE h) {
+    uint32_t i;
+
+    for (i = 1; i < FORTH_FILES; i++) {
+        if (!g_file[i]) {
+            g_file[i] = h;
+            return i;
+        }
+    }
+    CloseHandle(h);
+    return 0;
+}
+
+static void op_getcwd(uint32_t addr) {
+    char tmp[1024];
+    DWORD n;
+
+    if (!in_map(addr, 258)) return;
+    n = GetCurrentDirectoryA((DWORD)sizeof tmp, tmp);
+    if (n == 0 || n >= sizeof tmp) n = 0;
+    if (n > 255) n = 255;
+    g_rw[addr] = (uint8_t)n;
+    if (n) memcpy(g_rw + addr + 1, tmp, n);
+    g_rw[addr + 1 + n] = 0;
+}
+
+static void op_dir(uint32_t addr, uint32_t len) {
+    char spec[PATH_N];
+    char pat[PATH_N];
+    WIN32_FIND_DATAA fd;
+    HANDLE find;
+    unsigned files = 0;
+    unsigned long long bytes = 0;
+    const char *use = spec;
+    DWORD attr;
+    size_t n;
+
+    if (copy_forth(addr, len, spec, sizeof spec) != 0 || spec[0] == 0)
+        snprintf(spec, sizeof spec, "*.*");
+    if (!strchr(spec, '*') && !strchr(spec, '?')) {
+        attr = GetFileAttributesA(spec);
+        if (attr != INVALID_FILE_ATTRIBUTES &&
+            (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            n = strlen(spec);
+            if (n && (spec[n - 1] == '\\' || spec[n - 1] == '/'))
+                snprintf(pat, sizeof pat, "%s*.*", spec);
+            else
+                snprintf(pat, sizeof pat, "%s\\*.*", spec);
+            use = pat;
+        }
+    }
+    host_say("\nDirectory of: ");
+    host_say(use);
+    find = FindFirstFileA(use, &fd);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            unsigned long long sz;
+
+            if (strcmp(fd.cFileName, ".") == 0 ||
+                strcmp(fd.cFileName, "..") == 0)
+                continue;
+            files++;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                host_say("\n         dir ");
+            } else {
+                sz = ((unsigned long long)fd.nFileSizeHigh << 32) |
+                     fd.nFileSizeLow;
+                bytes += sz;
+                host_fmt("\n%12u ", fd.nFileSizeLow);
+            }
+            host_say(fd.cFileName);
+        } while (FindNextFileA(find, &fd));
+        FindClose(find);
+    }
+    host_fmt("\n%u Files displayed, using %llu bytes of disk.", files, bytes);
+}
+
+static int edit_save(HWND owner) {
+    int n;
+    char *buf;
+    HANDLE h;
+    DWORD wrote = 0;
+    char title[PATH_N + 40];
+
+    if (!g_ed_text || !g_ed_path[0]) return 0;
+    n = GetWindowTextLengthA(g_ed_text);
+    if (n < 0) n = 0;
+    if ((unsigned)n > EDIT_CAP) n = (int)EDIT_CAP;
+    buf = (char *)malloc((size_t)n + 1u);
+    if (!buf) {
+        MessageBoxA(owner, "Out of memory.", "Win32Forth EDIT",
+                    MB_OK | MB_ICONERROR);
+        return 0;
+    }
+    GetWindowTextA(g_ed_text, buf, n + 1);
+    h = CreateFileA(g_ed_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        free(buf);
+        MessageBoxA(owner, "Cannot write that file.", "Win32Forth EDIT",
+                    MB_OK | MB_ICONERROR);
+        return 0;
+    }
+    if (n && (!WriteFile(h, buf, (DWORD)n, &wrote, NULL) || wrote != (DWORD)n)) {
+        CloseHandle(h);
+        free(buf);
+        MessageBoxA(owner, "Cannot write that file.", "Win32Forth EDIT",
+                    MB_OK | MB_ICONERROR);
+        return 0;
+    }
+    CloseHandle(h);
+    free(buf);
+    g_ed_dirty = 0;
+    snprintf(title, sizeof title, "Win32Forth EDIT %s", g_ed_path);
+    SetWindowTextA(owner, title);
+    return 1;
+}
+
+static void edit_try_close(HWND hwnd) {
+    int r;
+
+    if (g_ed_dirty) {
+        r = MessageBoxA(hwnd, "Save changes?", "Win32Forth EDIT",
+                        MB_YESNOCANCEL | MB_ICONQUESTION);
+        if (r == IDCANCEL) return;
+        if (r == IDYES && !edit_save(hwnd)) return;
+    }
+    DestroyWindow(hwnd);
+}
+
+static LRESULT CALLBACK edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_SIZE: {
+        int w = (int)(short)LOWORD(lp);
+        int h = (int)(short)HIWORD(lp);
+        int top;
+
+        if (w < 0) w = 0;
+        if (h < 0) h = 0;
+        top = h - 36;
+        if (top < 0) top = 0;
+        if (g_ed_text) MoveWindow(g_ed_text, 0, 0, w, top, TRUE);
+        if (g_ed_save) MoveWindow(g_ed_save, 8, top + 4, 80, 28, TRUE);
+        if (g_ed_close) MoveWindow(g_ed_close, 96, top + 4, 80, 28, TRUE);
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == EDIT_SAVE && HIWORD(wp) == BN_CLICKED) {
+            edit_save(hwnd);
+            return 0;
+        }
+        if (LOWORD(wp) == EDIT_CLOSE && HIWORD(wp) == BN_CLICKED) {
+            edit_try_close(hwnd);
+            return 0;
+        }
+        if (HIWORD(wp) == EN_CHANGE && !g_ed_load) g_ed_dirty = 1;
+        return 0;
+    case WM_CLOSE:
+        edit_try_close(hwnd);
+        return 0;
+    case WM_DESTROY:
+        g_ed_text = NULL;
+        g_ed_save = NULL;
+        g_ed_close = NULL;
+        return 0;
+    default:
+        return DefWindowProcA(hwnd, msg, wp, lp);
+    }
+}
+
+static int edit_read(const char *path, char **out) {
+    HANDLE h;
+    DWORD attr, got = 0;
+    LARGE_INTEGER sz;
+    uint8_t *raw;
+    char *text;
+    size_t i, j, n;
+
+    *out = NULL;
+    attr = GetFileAttributesA(path);
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        host_say("\nEDIT: that is a directory");
+        return -1;
+    }
+    h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        *out = (char *)calloc(1, 1);
+        return *out ? 0 : -1;
+    }
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0 ||
+        (unsigned long long)sz.QuadPart > EDIT_CAP) {
+        CloseHandle(h);
+        host_say("\nEDIT: file is too large");
+        return -1;
+    }
+    n = (size_t)sz.QuadPart;
+    raw = (uint8_t *)malloc(n ? n : 1u);
+    if (!raw) {
+        CloseHandle(h);
+        host_say("\nEDIT: out of memory");
+        return -1;
+    }
+    if (n && (!ReadFile(h, raw, (DWORD)n, &got, NULL) || got != (DWORD)n)) {
+        free(raw);
+        CloseHandle(h);
+        host_say("\nEDIT: cannot read that file");
+        return -1;
+    }
+    CloseHandle(h);
+    text = (char *)malloc(n * 2u + 1u);
+    if (!text) {
+        free(raw);
+        host_say("\nEDIT: out of memory");
+        return -1;
+    }
+    for (i = 0, j = 0; i < n; i++) {
+        if (raw[i] == 0) break;
+        if (raw[i] == '\r') {
+            text[j++] = '\r';
+            text[j++] = '\n';
+            if (i + 1 < n && raw[i + 1] == '\n') i++;
+        } else if (raw[i] == '\n') {
+            text[j++] = '\r';
+            text[j++] = '\n';
+        } else {
+            text[j++] = (char)raw[i];
+        }
+    }
+    text[j] = 0;
+    free(raw);
+    *out = text;
+    return 0;
+}
+
+static int edit_open(const char *path) {
+    static int registered;
+    WNDCLASSA wc;
+    HWND hwnd;
+    char *text = NULL;
+    char title[PATH_N + 40];
+    MSG msg;
+    HINSTANCE inst;
+    RECT rc;
+
+    if (edit_read(path, &text) != 0) return 0;
+    inst = GetModuleHandleA(NULL);
+    if (!registered) {
+        memset(&wc, 0, sizeof wc);
+        wc.lpfnWndProc = edit_proc;
+        wc.hInstance = inst;
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.lpszClassName = "w32fedit";
+        if (!RegisterClassA(&wc) &&
+            GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            free(text);
+            host_say("\nEDIT: cannot open a window");
+            return 0;
+        }
+        registered = 1;
+    }
+    snprintf(g_ed_path, sizeof g_ed_path, "%s", path);
+    snprintf(title, sizeof title, "Win32Forth EDIT %s", path);
+    hwnd = CreateWindowExA(0, "w32fedit", title, WS_OVERLAPPEDWINDOW,
+                           CW_USEDEFAULT, CW_USEDEFAULT, 900, 700,
+                           NULL, NULL, inst, NULL);
+    if (!hwnd) {
+        free(text);
+        host_say("\nEDIT: cannot open a window");
+        return 0;
+    }
+    g_ed_text = CreateWindowExA(
+        WS_EX_CLIENTEDGE, "EDIT", "",
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE |
+            ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_WANTRETURN,
+        0, 0, 10, 10, hwnd, (HMENU)1, inst, NULL);
+    g_ed_save = CreateWindowA(
+        "BUTTON", "Save", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)EDIT_SAVE, inst, NULL);
+    g_ed_close = CreateWindowA(
+        "BUTTON", "Close", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)EDIT_CLOSE, inst, NULL);
+    if (!g_ed_text || !g_ed_save || !g_ed_close) {
+        DestroyWindow(hwnd);
+        free(text);
+        host_say("\nEDIT: cannot open a window");
+        return 0;
+    }
+    SendMessageA(g_ed_text, WM_SETFONT,
+                 (WPARAM)GetStockObject(ANSI_FIXED_FONT), 0);
+    SendMessageA(g_ed_text, EM_SETLIMITTEXT, EDIT_CAP, 0);
+    g_ed_load = 1;
+    SetWindowTextA(g_ed_text, text ? text : "");
+    g_ed_load = 0;
+    g_ed_dirty = 0;
+    free(text);
+    GetClientRect(hwnd, &rc);
+    SendMessageA(hwnd, WM_SIZE, 0, MAKELPARAM(rc.right, rc.bottom));
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
+    while (IsWindow(hwnd)) {
+        if (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) continue;
+            if (msg.message == WM_KEYDOWN && msg.wParam == 'S' &&
+                (GetKeyState(VK_CONTROL) & 0x8000)) {
+                edit_save(hwnd);
+                continue;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        } else {
+            WaitMessage();
+        }
+    }
+    return 0;
+}
+
+static int seek_to(HANDLE h, int64_t pos, DWORD method, int64_t *out) {
+    LARGE_INTEGER in, got;
+
+    in.QuadPart = pos;
+    got.QuadPart = 0;
+    if (!SetFilePointerEx(h, in, &got, method)) return -1;
+    if (out) *out = got.QuadPart;
+    return 0;
+}
+
+static uint32_t op_open(uint64_t *sp, int create) {
+    uint32_t fam = cell_pop(sp);
+    uint32_t len = cell_pop(sp);
+    uint32_t addr = cell_pop(sp);
+    char path[PATH_N];
+    HANDLE h;
+    uint32_t id;
+
+    if (copy_forth(addr, len, path, sizeof path) != 0 || path[0] == 0) {
+        cell_push(sp, 0);
+        return (uint32_t)-1;
+    }
+    h = CreateFileA(path, fam ? fam : GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                    create ? CREATE_ALWAYS : OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        cell_push(sp, 0);
+        return (uint32_t)-1;
+    }
+    id = file_alloc(h);
+    cell_push(sp, id);
+    return id ? 0 : (uint32_t)-1;
+}
+
+static uint32_t op_read_line(uint64_t *sp) {
+    uint32_t id = cell_pop(sp);
+    uint32_t u1 = cell_pop(sp);
+    uint32_t addr = cell_pop(sp);
+    HANDLE h = file_handle(id);
+    uint32_t n = 0;
+    uint32_t flag = 0;
+    char ch;
+    DWORD got;
+    int64_t back;
+
+    if (!h || !in_map(addr, u1)) {
+        cell_push(sp, 0);
+        cell_push(sp, 0);
+        return (uint32_t)-1;
+    }
+    for (;;) {
+        if (!ReadFile(h, &ch, 1, &got, NULL)) {
+            cell_push(sp, n);
+            cell_push(sp, 0);
+            return (uint32_t)-1;
+        }
+        if (got == 0) {
+            flag = n ? (uint32_t)-1 : 0;
+            break;
+        }
+        if (ch == '\n') {
+            flag = (uint32_t)-1;
+            break;
+        }
+        if (ch == '\r') {
+            if (!ReadFile(h, &ch, 1, &got, NULL)) {
+                cell_push(sp, n);
+                cell_push(sp, 0);
+                return (uint32_t)-1;
+            }
+            if (got == 1 && ch != '\n') {
+                if (seek_to(h, -1, FILE_CURRENT, &back) != 0) {
+                    cell_push(sp, n);
+                    cell_push(sp, 0);
+                    return (uint32_t)-1;
+                }
+            }
+            flag = (uint32_t)-1;
+            break;
+        }
+        if (n >= u1) {
+            if (seek_to(h, -1, FILE_CURRENT, &back) != 0) {
+                cell_push(sp, n);
+                cell_push(sp, 0);
+                return (uint32_t)-1;
+            }
+            flag = (uint32_t)-1;
+            break;
+        }
+        g_rw[addr + n] = (uint8_t)ch;
+        n++;
+    }
+    cell_push(sp, n);
+    cell_push(sp, flag);
+    return 0;
+}
+
+/* ( args... sel -- result ). x0 is the absolute data-stack pointer.
+ * The selector was TOS and is not on that stack. The new stack pointer
+ * is written at origin 0x1E0 and the new TOS at 0x1E8. */
+static void host_dispatch(uint64_t sp, uint32_t sel) {
+    uint32_t a, u, a2, u2, id, lo, hi, x, tos;
+    char path[PATH_N], path2[PATH_N];
+    HANDLE h;
+    DWORD got, attr;
+    int64_t pos;
+    char crlf[2];
+
+    if (!g_rw) return;
+    tos = (uint32_t)-1;
+    switch (sel) {
+    case OP_GETCWD:
+        op_getcwd(cell_pop(&sp));
+        tos = 0;
+        break;
+    case OP_CHDIR:
+        a = cell_pop(&sp);
+        tos = 0;
+        if (copy_z(a, path, sizeof path) == 0 && path[0] &&
+            SetCurrentDirectoryA(path))
+            tos = (uint32_t)-1;
+        break;
+    case OP_DIR:
+        u = cell_pop(&sp);
+        a = cell_pop(&sp);
+        op_dir(a, u);
+        tos = 0;
+        break;
+    case OP_EDIT:
+        a = cell_pop(&sp);
+        tos = 0;
+        if (copy_z(a, path, sizeof path) != 0 || path[0] == 0)
+            host_say("\nEDIT needs a filename");
+        else
+            edit_open(path);
+        break;
+    case OP_OPEN:
+        tos = op_open(&sp, 0);
+        break;
+    case OP_CREATE:
+        tos = op_open(&sp, 1);
+        break;
+    case OP_CLOSE:
+        id = cell_pop(&sp);
+        h = file_handle(id);
+        tos = (uint32_t)-1;
+        if (h) {
+            g_file[id] = NULL;
+            tos = CloseHandle(h) ? 0 : (uint32_t)-1;
+        }
+        break;
+    case OP_READ:
+        id = cell_pop(&sp);
+        u = cell_pop(&sp);
+        a = cell_pop(&sp);
+        h = file_handle(id);
+        got = 0;
+        if (!h || !in_map(a, u) ||
+            (u && !ReadFile(h, g_rw + a, u, &got, NULL))) {
+            cell_push(&sp, 0);
+            tos = (uint32_t)-1;
+        } else {
+            cell_push(&sp, got);
+            tos = 0;
+        }
+        break;
+    case OP_WRITE:
+        id = cell_pop(&sp);
+        u = cell_pop(&sp);
+        a = cell_pop(&sp);
+        h = file_handle(id);
+        got = 0;
+        if (!h || (u && !in_map(a, u)) ||
+            (u && (!WriteFile(h, g_rw + a, u, &got, NULL) || got != u)))
+            tos = (uint32_t)-1;
+        else
+            tos = 0;
+        break;
+    case OP_DELETE:
+        u = cell_pop(&sp);
+        a = cell_pop(&sp);
+        if (copy_forth(a, u, path, sizeof path) != 0 || path[0] == 0 ||
+            !DeleteFileA(path))
+            tos = (uint32_t)-1;
+        else
+            tos = 0;
+        break;
+    case OP_RENAME:
+        u2 = cell_pop(&sp);
+        a2 = cell_pop(&sp);
+        u = cell_pop(&sp);
+        a = cell_pop(&sp);
+        if (copy_forth(a, u, path, sizeof path) != 0 ||
+            copy_forth(a2, u2, path2, sizeof path2) != 0 ||
+            !MoveFileA(path, path2))
+            tos = (uint32_t)-1;
+        else
+            tos = 0;
+        break;
+    case OP_FPOS:
+        id = cell_pop(&sp);
+        h = file_handle(id);
+        pos = 0;
+        if (!h || seek_to(h, 0, FILE_CURRENT, &pos) != 0) {
+            cell_push(&sp, 0);
+            cell_push(&sp, 0);
+            tos = (uint32_t)-1;
+        } else {
+            cell_push(&sp, (uint32_t)pos);
+            cell_push(&sp, (uint32_t)((uint64_t)pos >> 32));
+            tos = 0;
+        }
+        break;
+    case OP_REPOS:
+        id = cell_pop(&sp);
+        hi = cell_pop(&sp);
+        lo = cell_pop(&sp);
+        h = file_handle(id);
+        pos = ((int64_t)(uint64_t)hi << 32) | lo;
+        tos = (!h || seek_to(h, pos, FILE_BEGIN, NULL) != 0) ?
+              (uint32_t)-1 : 0;
+        break;
+    case OP_FSIZE:
+        id = cell_pop(&sp);
+        h = file_handle(id);
+        {
+            LARGE_INTEGER sz;
+            sz.QuadPart = 0;
+            if (!h || !GetFileSizeEx(h, &sz)) {
+                cell_push(&sp, 0);
+                cell_push(&sp, 0);
+                tos = (uint32_t)-1;
+            } else {
+                cell_push(&sp, (uint32_t)sz.QuadPart);
+                cell_push(&sp, (uint32_t)((uint64_t)sz.QuadPart >> 32));
+                tos = 0;
+            }
+        }
+        break;
+    case OP_STATUS:
+        u = cell_pop(&sp);
+        a = cell_pop(&sp);
+        x = 0;
+        tos = (uint32_t)-1;
+        if (copy_forth(a, u, path, sizeof path) == 0 && path[0]) {
+            attr = GetFileAttributesA(path);
+            if (attr != INVALID_FILE_ATTRIBUTES) {
+                x = attr;
+                tos = 0;
+            }
+        }
+        cell_push(&sp, x);
+        break;
+    case OP_FLUSH:
+        h = file_handle(cell_pop(&sp));
+        tos = (h && FlushFileBuffers(h)) ? 0 : (uint32_t)-1;
+        break;
+    case OP_RESIZE:
+        id = cell_pop(&sp);
+        hi = cell_pop(&sp);
+        lo = cell_pop(&sp);
+        h = file_handle(id);
+        pos = ((int64_t)(uint64_t)hi << 32) | lo;
+        tos = (!h || seek_to(h, pos, FILE_BEGIN, NULL) != 0 ||
+               !SetEndOfFile(h)) ? (uint32_t)-1 : 0;
+        break;
+    case OP_APPEND:
+        h = file_handle(cell_pop(&sp));
+        tos = (!h || seek_to(h, 0, FILE_END, NULL) != 0) ?
+              (uint32_t)-1 : 0;
+        break;
+    case OP_RLINE:
+        tos = op_read_line(&sp);
+        break;
+    case OP_WLINE:
+        id = cell_pop(&sp);
+        u = cell_pop(&sp);
+        a = cell_pop(&sp);
+        h = file_handle(id);
+        got = 0;
+        crlf[0] = '\r';
+        crlf[1] = '\n';
+        if (!h || (u && !in_map(a, u)) ||
+            (u && (!WriteFile(h, g_rw + a, u, &got, NULL) || got != u)) ||
+            !WriteFile(h, crlf, 2, &got, NULL) || got != 2)
+            tos = (uint32_t)-1;
+        else
+            tos = 0;
+        break;
+    default:
+        tos = (uint32_t)-1;
+        break;
+    }
+    host_done(sp, tos);
+}
+
+static void plant_stub(void) {
+    void *fn = (void *)(uintptr_t)host_dispatch;
+
+    memcpy(g_rw + HOST_STUB, host_stub_insns, sizeof host_stub_insns);
+    memcpy(g_rw + HOST_FN, &fn, sizeof fn);
 }
 
 static void plant_ptr(unsigned off, void *fn) {
@@ -346,6 +1284,7 @@ static void plant_ptr(unsigned off, void *fn) {
 }
 
 static void plant_hosts(void) {
+    plant_stub();
     plant_ptr(HOST_EMIT, (void *)(uintptr_t)img_emit);
     plant_ptr(HOST_KEY, (void *)(uintptr_t)img_key);
     plant_ptr(HOST_KEYQ, (void *)(uintptr_t)img_keyq);
@@ -448,7 +1387,7 @@ static LONG CALLBACK on_fault(EXCEPTION_POINTERS *ep) {
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
-static int boot_bytes(uint8_t *file, long flen) {
+static int boot_bytes(uint8_t *file, size_t flen) {
     uint32_t magic, aactual, sactual, ssep, entry, sysize;
 
     if (flen < 32) return -1;
@@ -461,8 +1400,8 @@ static int boot_bytes(uint8_t *file, long flen) {
         fprintf(stderr, "w32fwin: bad MAGIC# %u\n", magic);
         return -1;
     }
-    if (aactual == 0 || aactual > (uint32_t)flen) aactual = (uint32_t)flen;
-    if (sactual && aactual + sactual > (uint32_t)flen) {
+    if (aactual == 0 || (size_t)aactual > flen) aactual = (uint32_t)flen;
+    if (sactual && (size_t)aactual + (size_t)sactual > flen) {
         fprintf(stderr, "w32fwin: truncated dual image\n");
         return -1;
     }
@@ -495,36 +1434,25 @@ static int boot_bytes(uint8_t *file, long flen) {
 }
 
 static int boot_path(const char *path) {
-    FILE *fp;
-    uint8_t *file;
-    long flen;
-    int rc;
+    uint8_t *file = NULL;
+    size_t flen = 0, off = 0;
+    int rc, rd;
 
-    fp = fopen(path, "rb");
-    if (!fp) {
-        fprintf(stderr, "w32fwin: cannot open %s\n", path);
+    rd = read_whole(path, &file, &flen);
+    if (rd != 0) {
+        fprintf(stderr, rd == -2 ? "w32fwin: %s is too large\n"
+                                 : "w32fwin: cannot open %s\n",
+                path);
         return -1;
     }
-    if (fseek(fp, 0, SEEK_END) != 0) {
-        fclose(fp);
-        return -1;
-    }
-    flen = ftell(fp);
-    rewind(fp);
-    if (flen < 32 || (unsigned long)flen > MAP_SIZE) {
+    if (pe_payload_off(file, flen, &off) == 0 && image_at(file, flen, off))
+        rc = boot_bytes(file + off, flen - off);
+    else if (flen > MAP_SIZE) {
         fprintf(stderr, "w32fwin: %s is not a tkernel image\n", path);
-        fclose(fp);
-        return -1;
+        rc = -1;
+    } else {
+        rc = boot_bytes(file, flen);
     }
-    file = (uint8_t *)malloc((size_t)flen);
-    if (!file || fread(file, 1, (size_t)flen, fp) != (size_t)flen) {
-        fprintf(stderr, "w32fwin: read failed\n");
-        fclose(fp);
-        free(file);
-        return -1;
-    }
-    fclose(fp);
-    rc = boot_bytes(file, flen);
     free(file);
     return rc;
 }
@@ -560,19 +1488,31 @@ static int file_exists(const char *path) {
 }
 
 static void exe_dir(char *out, size_t n) {
-    DWORD got;
     char *slash;
 
-    out[0] = 0;
-    got = GetModuleFileNameA(NULL, out, (DWORD)n);
-    if (got == 0 || got >= n) {
-        out[0] = 0;
-        return;
-    }
+    if (exe_module(out, n) != 0) return;
     slash = strrchr(out, '\\');
     if (!slash) slash = strrchr(out, '/');
     if (slash) *slash = 0;
     else out[0] = 0;
+}
+
+/* Path of this program when it carries an APPSAVE dictionary. */
+static int self_embedded(char *out, size_t n) {
+    char self[PATH_N];
+    uint8_t *file = NULL;
+    size_t flen = 0, off = 0;
+
+    if (exe_module(self, sizeof self) != 0) return -1;
+    if (read_whole(self, &file, &flen) != 0) return -1;
+    if (pe_payload_off(file, flen, &off) != 0 || !image_at(file, flen, off)) {
+        free(file);
+        return -1;
+    }
+    free(file);
+    if (strlen(self) + 1 > n) return -1;
+    memcpy(out, self, strlen(self) + 1);
+    return 0;
 }
 
 static int ends_with_ci(const char *s, const char *suf) {
@@ -619,6 +1559,7 @@ static int find_image(const char *given, char *out, size_t n) {
         snprintf(out, n, "%s", given);
         return 0;
     }
+    if (self_embedded(out, n) == 0) return 0;
     env = getenv("W32F_IMAGE");
     if (env && env[0]) {
         if (!file_exists(env)) {
@@ -669,7 +1610,17 @@ static void setup_console(void) {
     }
     if (GetConsoleMode(out, &mode)) g_console_out = 1;
     SetConsoleOutputCP(CP_UTF8);
-    SetConsoleTitleA("Win32ForthWin");
+    {
+        char self[PATH_N];
+        char *base;
+        if (exe_module(self, sizeof self) == 0) {
+            base = strrchr(self, '\\');
+            if (!base) base = strrchr(self, '/');
+            SetConsoleTitleA(base ? base + 1 : self);
+        } else {
+            SetConsoleTitleA("Win32ForthWin");
+        }
+    }
 }
 
 static void restore_console(void) {
@@ -687,13 +1638,17 @@ static void usage(void) {
     fprintf(stderr,
             "w32fwin [image] [--eval \"forth line\"]\n"
             "\n"
-            "Boots a Win32ForthZ tkernel.img. The default search is\n"
-            "build\\tkernel.img, then ..\\Win32ForthZ\\build\\tkernel.img,\n"
-            "then the image beside this project. W32F_IMAGE overrides the search.\n"
+            "Boots a Win32ForthZ tkernel image. With no image, a program\n"
+            "written by APPSAVE boots the dictionary stored in itself.\n"
+            "Otherwise the search is build\\tkernel.img, then\n"
+            "..\\Win32ForthZ\\build\\tkernel.img, then the image beside this\n"
+            "project. W32F_IMAGE is used when this program has no stored\n"
+            "dictionary.\n"
             "\n"
             "With no --eval, COLD runs. AUTOLOAD includes\n"
             "Win32ForthZ/Resources/AutoLoad/autoload.fth from the Win32ForthZ\n"
-            "git root. --eval runs one line and does not AUTOLOAD.\n");
+            "git root when the image is not a turnkey snapshot. --eval runs\n"
+            "one line and does not AUTOLOAD.\n");
 }
 
 int main(int argc, char **argv) {

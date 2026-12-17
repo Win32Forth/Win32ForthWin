@@ -23,17 +23,11 @@ or as a mapped drive. Do not assume `C:\Users\...\Documents`. Search for
 `Win32ForthWin\build.bat` and `Win32ForthZ\build\tkernel.img`.
 
 Win32ForthZ is the git repo. Its git root is the folder that contains
-`Makefile`, `build\`, and the inner `Win32ForthZ\` sources. HEAD is
-`9421d54` ("Version 0.6.0: WORDS, classes, and ENVIRONMENT."). Three
-files are modified and not committed:
-
-- `Win32ForthZ\Kernel\tkernel.fth`
-- `Win32ForthZ\Kernel\tkernel_load.c`
-- `Win32ForthZ\Resources\Library\Compat.fth`
-
-Those edits name the image-header addresses (`&ORIGIN`, `&APP-ACTUAL`,
-`&SYS-SEPARATION`, and the vector cells). Leave them. Do not revert
-them. Do not commit either tree unless asked.
+`Makefile`, `build\`, and the inner `Win32ForthZ\` sources. The
+image-header address names (`&ORIGIN`, `&APP-ACTUAL`,
+`&SYS-SEPARATION`, and the vector cells) are committed in `0b3a93e`.
+Do not revert them. Version 0.6.1 (build 5) is the Windows directory,
+file, and EDIT words. Do not commit either tree unless asked.
 
 Win32ForthWin is its own git repo, https://github.com/Win32Forth/Win32ForthWin.
 A git directory also exists on the parent `XCodeProjects` folder. Do not
@@ -67,7 +61,8 @@ C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\
 ```
 
 The enter instructions were assembled on the Mac with clang, as a syntax
-check of the ARM64 opcodes. `armasm64` and `cl` have not seen these files.
+check of the ARM64 opcodes. `build.bat` has since assembled and linked
+them on the Windows 11 ARM64 guest. `build\w32fwin.exe` runs.
 
 ## Rules
 
@@ -88,8 +83,9 @@ check of the ARM64 opcodes. `armasm64` and `cl` have not seen these files.
 - Do not change PFIND, the FIND search, or INTERPRET unless a new bug
   forces it. The old 512 leak is fixed. Do not put `DUP>R` / `NIP` back
   into kernel FIND.
-- Do not start CHDIR, DIR, a portable Utils, or a disassembler as part
-  of bringing the console up.
+- CHDIR, CD, DIR, the ANSI file words, and EDIT are Windows host words
+  in `files-win.fth`. Do not FLOAD `ANSFILE.F`, `REGISTRY.F`, `Utils.f`,
+  or `wined.F` to get them. Do not start a disassembler unless asked.
 - `FLOAT.F` stays out. It is x86 FPU code.
 - Kernel `WORDS` stays commented. `?DUP` in high-level library code is
   not available as a general word to reach for. There is a CODE `?DUP`
@@ -98,8 +94,8 @@ check of the ARM64 opcodes. `armasm64` and `cl` have not seen these files.
   not reverse them.
 - Compat `2@` is Win32Forth order, not ANS order: TOS is the low cell
   at `addr`, NOS is the high cell at `addr+4`.
-- Do not bump the Mac version. It is 0.6.0 build 4. No DMG and no GitHub
-  release unless asked.
+- The Mac version is 0.6.1 build 5. No DMG and no GitHub release unless
+  asked.
 - Git author, if a commit is requested later: `Win32Forth <win32forth@mac.com>`.
 - Finish the ARM64 console before any x86 work. An x86 image of a kernel
   that has not yet run on Windows is two unknowns at once.
@@ -208,7 +204,7 @@ They are not Forth cells. CODE in the image does `BLR` to them.
 | 0xA8 | `host_save2` | w0 haddr, w1 hlen, w2 daddr, w3 dlen, x4 path. Returns ior. |
 | 0xB0 | `img_refill` | returns -1 or 0. |
 | 0xB8 | `img_close_inc` | no arguments. |
-| 0xE0 | `host_appsave` | x0 = path. Returns ior. Writes a dictionary image. |
+| 0xE0 | `host_appsave` | x0 = path. Returns ior. Copies this exe and appends the dictionary. |
 
 x19 through x28 are live across every `BLR`. The C compiler preserves
 them. EMIT, KEY, REFILL, and CLOSE do not save x30. That is safe because
@@ -263,8 +259,10 @@ and does not change the directory.
 APPSAVE in the kernel turns `APP-TURNKEY` on, calls `(APPSAVE)`, then
 restores the flag in the running image. The file is written while the
 flag is on, so booting the saved image skips AUTOLOAD. The Windows host
-writes the dictionary bytes and the head bytes to the path you gave. It
-does not build an `.exe` and it does not add `.app`.
+copies the running exe, without any older overlay, and appends the
+dictionary bytes and the head bytes. A name that does not end in `.exe`
+gets that suffix. Launching that program with no image argument boots
+the appended dictionary. It does not add `.app`.
 
 Link with `/GUARD:NO`. `NEXT` is a raw `BR` into the mapped image.
 Control Flow Guard does not know those targets. Do not add `/GUARD:CF`.
@@ -414,20 +412,18 @@ Write a two-line file anywhere and `INCLUDE` it. A missing file prints
 word prints `<name> is undefined` and aborts that include only.
 
 ```
-APPSAVE w32f-test.img
+APPSAVE w32f-test.exe
 ```
 
-Stderr from the host: `wrote dictionary image w32f-test.img`. Forth
-also prints `Application w32f-test.img written`. Quit, then:
-
-```
-w32fwin.exe w32f-test.img
-```
+Stderr from the host: `wrote` and the full path of `w32f-test.exe`.
+Forth also prints `Application w32f-test.exe written`. A name with no
+`.exe` suffix is saved as that name plus `.exe`. Quit, then double-click
+`w32f-test.exe` or run it with no image argument.
 
 That boot must skip AUTOLOAD because turnkey was on in the snapshot.
 It should still print `Win32ForthZ tkernel` and reach `ok`. `STAR` will
 not exist unless it was compiled before `APPSAVE`. Delete
-`w32f-test.img` when the check is done, or leave it out of any commit.
+`w32f-test.exe` when the check is done, or leave it out of any commit.
 
 Undefined word:
 
@@ -449,8 +445,8 @@ A stack underflow prints `stack underflow`.
 - `README.md` is updated to say the exe was built and run, and to record
   the `entry=` value of the image that ran.
 
-That is the ARM64 Windows version of this host. It is a console. It is
-not WinEd.
+That is the ARM64 Windows version of this host. `DIR`, `CHDIR`, and
+`EDIT` are host words. The original WinEd sources are not loaded.
 
 ## Part 2. x86 Windows, after Part 1 has run
 
@@ -617,15 +613,13 @@ banner. Do not expect 24232.
 
 Leave these until both consoles have run.
 
-- WinEd, `wined.F`, `GENERIC.F`, and any word whose body is a Win32
-  `Call`. The editor is a later project. The original sources stay
+- WinEd's sources (`wined.F`, `GENERIC.F`) and any word whose body is a
+  Win32 `Call`. `EDIT` is a host window. The original sources stay
   untrimmed.
-- A double-clickable Windows application bundle. APPSAVE writes an
-  image. The exe stays `w32fwin.exe`.
-- CHDIR, CD, DIR, portable Utils, FLOAT.F, and an ARM64 or x64
-  disassembler.
+- Portable Utils, FLOAT.F, and an ARM64 or x64 disassembler.
+  CHDIR, CD, DIR, and the ANSI file words are in `files-win.fth`.
 - The Mac Swift console, code signing, and the `.app` APPSAVE path.
-- A version bump, a DMG, or a GitHub release.
+- A DMG or a GitHub release.
 - Commits. Ask first. Do not commit from the `XCodeProjects` parent.
 
 ## Report format
